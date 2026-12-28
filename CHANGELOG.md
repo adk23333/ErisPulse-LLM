@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Pass-through of reasoning controls on all inference methods and `model()`:
+  `reasoning_effort` maps to SlimX `completion_options`, while `extra_body`
+  fields (e.g. `{"enable_thinking": False}`) are merged into the outgoing
+  request body for provider-specific switches. `completion_options` from
+  `default_args`, aliases or call kwargs is now applied consistently and is
+  part of the model cache key.
+
+### Fixed
+
+- `generate` / `stream` / `json` / `inspect` / `parallel` previously dropped
+  `reasoning_effort`, `extra_body` and `completion_options` passed via kwargs,
+  aliases or `default_args`; they are now forwarded to SlimX requests so
+  thinking / reasoning mode can be disabled after migrating to this module.
+
 ## [0.1.0] - 2026-12-28
 
 ### Added

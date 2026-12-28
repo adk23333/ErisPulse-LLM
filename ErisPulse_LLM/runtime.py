@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
@@ -137,6 +138,80 @@ def _normalize_prompt(
     raise TypeError("prompt 必须是 str 或 Sequence[Message]")
 
 
+def _freeze_options(value: Any) -> Any:
+    """把请求级选项转为可哈希结构，用于模型缓存键。"""
+    if isinstance(value, Mapping):
+        return tuple(
+            sorted((str(key), _freeze_options(item)) for key, item in value.items())
+        )
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_options(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_freeze_options(item) for item in value)
+    try:
+        hash(value)
+    except TypeError:
+        return repr(value)
+    return value
+
+
+def _split_call_options(
+    args: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """拆分合并后的推理参数。
+
+    返回 ``(completion_options, extra_body, call_overrides)``：
+
+    - ``completion_options``：传给 slimx 模型构造器的请求级选项（``completion_options``
+      键本体，以及便捷键 ``reasoning_effort``）。
+    - ``extra_body``：原样并入请求 ``extra`` 的 Provider 扩展字段（如
+      ``{"enable_thinking": False}``）；slimx 的 ``completion_options`` 白名单不含这些键，
+      由运行时在模型构造后补入。
+    - ``call_overrides``：其余单次调用参数（如 ``temperature`` / ``max_tokens``），
+      作为 ``**overrides`` 传给模型调用。
+    """
+    call_args = dict(args)
+    completion_options: dict[str, Any] = {}
+    raw_options = call_args.pop("completion_options", None)
+    if raw_options is not None:
+        if not isinstance(raw_options, Mapping):
+            raise LLMConfigError("completion_options 必须是键值表（dict）")
+        completion_options.update(raw_options)
+    if "reasoning_effort" in call_args:
+        effort = call_args.pop("reasoning_effort")
+        if effort is not None:
+            completion_options["reasoning_effort"] = effort
+    raw_extra_body = call_args.pop("extra_body", None)
+    extra_body: dict[str, Any] = {}
+    if raw_extra_body is not None:
+        if not isinstance(raw_extra_body, Mapping):
+            raise LLMConfigError("extra_body 必须是键值表（dict）")
+        extra_body = copy.deepcopy(dict(raw_extra_body))
+    return completion_options, extra_body, call_args
+
+
+def _merge_extra_body(
+    model_instance: Any,
+    extra_body: Mapping[str, Any],
+    completion_options: Mapping[str, Any] | None = None,
+) -> None:
+    """把原始 ``extra_body`` 字段并入模型实例的请求 extras。
+
+    slimx 的 ``Model`` / ``AsyncModel`` 每次请求都从 ``_completion_options`` 构造
+    ``ChatRequest.extra``，但公开的 ``completion_options`` 校验白名单不包含
+    Provider 自定义字段（如 ``enable_thinking``）。因此在模型构造完成后合并额外字段，
+    使它们进入实际 HTTP 请求体。
+    """
+    existing = getattr(model_instance, "_completion_options", None)
+    if isinstance(existing, Mapping):
+        merged = dict(existing)
+    else:
+        # 测试替身 / 未来 slimx 变更：缺少内部映射时用构造参数兜底
+        merged = dict(completion_options or {})
+    merged.update(extra_body)
+    setattr(model_instance, "_completion_options", merged)
+
+
 class LLMRuntime:
     """ErisPulse-LLM 运行时（与模块生命周期解耦，便于单独测试）。"""
 
@@ -247,7 +322,13 @@ class LLMRuntime:
     # 模型构造 / 缓存
     # ------------------------------------------------------------------
 
-    def _model_cache_key(self, resolved: ResolvedModel, *, async_mode: bool) -> tuple[Any, ...]:
+    def _model_cache_key(
+        self,
+        resolved: ResolvedModel,
+        *,
+        async_mode: bool,
+        request_options: Mapping[str, Any] | None = None,
+    ) -> tuple[Any, ...]:
         credentials = tuple(sorted(resolved.provider_kwargs.items()))
         return (
             resolved.model,
@@ -255,6 +336,7 @@ class LLMRuntime:
             resolved.timeout,
             resolved.retries,
             async_mode,
+            _freeze_options(dict(request_options or {})),
         )
 
     def _create_model(
@@ -264,6 +346,8 @@ class LLMRuntime:
         async_mode: bool,
         tools: Sequence[Any] | None = None,
         tool_runtime: str = "none",
+        completion_options: Mapping[str, Any] | None = None,
+        extra_body: Mapping[str, Any] | None = None,
         constructor_kwargs: Mapping[str, Any] | None = None,
     ) -> Any:
         model_cls = AsyncModel if async_mode else Model
@@ -276,12 +360,17 @@ class LLMRuntime:
         }
         if tools:
             kwargs["tools"] = list(tools)
+        if completion_options:
+            kwargs["completion_options"] = dict(completion_options)
         if constructor_kwargs:
             kwargs.update(constructor_kwargs)
         try:
-            return model_cls(resolved.model, **kwargs)
-        except (KeyError, ProviderAuthError) as exc:
+            instance = model_cls(resolved.model, **kwargs)
+        except (KeyError, ProviderAuthError, ValueError) as exc:
             raise LLMConfigError(f"无法创建模型 {resolved.model!r}：{exc}") from exc
+        if extra_body:
+            _merge_extra_body(instance, extra_body, completion_options)
+        return instance
 
     def _get_model(
         self,
@@ -291,16 +380,29 @@ class LLMRuntime:
         tools: Sequence[Any] | None = None,
         tool_runtime: str = "none",
     ) -> Any:
+        completion_options, extra_body, _ = _split_call_options(resolved.args)
         # 带 tools 的模型不缓存：工具集随调用变化，避免缓存键不可控增长
         if tools:
             return self._create_model(
-                resolved, async_mode=async_mode, tools=tools, tool_runtime=tool_runtime
+                resolved,
+                async_mode=async_mode,
+                tools=tools,
+                tool_runtime=tool_runtime,
+                completion_options=completion_options,
+                extra_body=extra_body,
             )
-        key = self._model_cache_key(resolved, async_mode=async_mode)
+        request_options = {**completion_options, **extra_body}
+        key = self._model_cache_key(
+            resolved, async_mode=async_mode, request_options=request_options
+        )
         model = self._models.get(key)
         if model is None:
             model = self._create_model(
-                resolved, async_mode=async_mode, tool_runtime=tool_runtime
+                resolved,
+                async_mode=async_mode,
+                tool_runtime=tool_runtime,
+                completion_options=completion_options,
+                extra_body=extra_body,
             )
             self._models[key] = model
         return model
@@ -314,14 +416,19 @@ class LLMRuntime:
     ) -> Any:
         """工厂方法：返回注入了凭据、超时、重试与日志 hooks 的 slimx 模型实例。"""
         resolved = self._resolver.resolve_model(name, overrides=overrides)
+        completion_options, extra_body, call_args = _split_call_options(resolved.args)
         constructor: dict[str, Any] = {}
-        for key in ("temperature", "max_tokens", "tools", "tool_runtime", "completion_options"):
-            if key in resolved.args:
-                constructor[key] = resolved.args[key]
+        for key in ("temperature", "max_tokens", "tools", "tool_runtime"):
+            if key in call_args:
+                constructor[key] = call_args[key]
         if constructor.get("tools") is not None:
             constructor["tools"] = list(constructor["tools"])
         return self._create_model(
-            resolved, async_mode=async_mode, constructor_kwargs=constructor
+            resolved,
+            async_mode=async_mode,
+            completion_options=completion_options,
+            extra_body=extra_body,
+            constructor_kwargs=constructor,
         )
 
     # ------------------------------------------------------------------
@@ -337,7 +444,8 @@ class LLMRuntime:
         native: bool,
         event: Any,
     ) -> Result:
-        overrides = {**resolved.args, "cancel_event": event}
+        _, _, call_args = _split_call_options(resolved.args)
+        overrides = {**call_args, "cancel_event": event}
         if native:
             result = await model_instance(messages, **overrides)
         else:
@@ -420,7 +528,8 @@ class LLMRuntime:
         native = self._supports_async(resolved.provider, streaming=False)
         model_instance = self._get_model(resolved, async_mode=native)
         with self._cancel_scope(cancel_event) as event:
-            overrides = {**resolved.args, "cancel_event": event}
+            _, _, call_args = _split_call_options(resolved.args)
+            overrides = {**call_args, "cancel_event": event}
             if native:
                 result = await model_instance.json(
                     messages, schema=schema, repair=repair, **overrides
@@ -462,7 +571,8 @@ class LLMRuntime:
             resolved, async_mode=native, tools=tools, tool_runtime="none"
         )
         with self._cancel_scope(cancel_event) as event:
-            overrides = {**resolved.args, "cancel_event": event}
+            _, _, call_args = _split_call_options(resolved.args)
+            overrides = {**call_args, "cancel_event": event}
             if native:
                 inner = model_instance.astream(messages, **overrides)
                 completed = False
@@ -569,7 +679,8 @@ class LLMRuntime:
         model_instance = self._get_model(
             resolved, async_mode=False, tools=tools, tool_runtime=tool_runtime
         )
-        overrides = dict(resolved.args)
+        _, _, call_args = _split_call_options(resolved.args)
+        overrides = dict(call_args)
         return model_instance.inspect(messages, stream=stream, **overrides)
 
     async def list_models(self, provider: str) -> list[str]:

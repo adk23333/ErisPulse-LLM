@@ -163,6 +163,39 @@ res = await sdk.LLM.generate("上海现在天气如何？", tools=[get_weather],
 res = await sdk.LLM.generate("这张图里有什么？", images=[image("cat.png")])
 ```
 
+### 关闭或调整思考模式（Reasoning）
+
+请求级参数与其他参数按同一优先级合并（单次 `**kwargs` > 别名预设 >
+`[LLM.default_args]`），对所有接受参数的方法生效（`generate`、`stream`、
+`stream_text`、`json`、`parallel`、`inspect`、`model`）：
+
+- `reasoning_effort="none"`：经 SlimX `completion_options` 透传（OpenAI / `oai`
+  Provider，合法取值由 SlimX 校验）。
+- `extra_body={...}`：原样并入请求体的扩展字段，适配 Provider 专属开关
+  （如 `{"enable_thinking": False}`）。
+- `completion_options={...}`：完整的 SlimX completion options 映射。
+
+```python
+from ErisPulse import sdk
+
+# 在可推理模型 / Qwen 兼容端点上关闭思考
+res = await sdk.LLM.generate(
+    "总结这份更新日志。",
+    reasoning_effort="none",
+    extra_body={"enable_thinking": False},
+)
+```
+
+也可以写入默认参数或别名预设：
+
+```toml
+[LLM.default_args]
+temperature = 0.7
+max_tokens = 1024
+reasoning_effort = "none"
+extra_body = { enable_thinking = false }
+```
+
 ### 多模型并行与 Dry-Run 调试
 
 ```python

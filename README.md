@@ -163,6 +163,40 @@ res = await sdk.LLM.generate("What's the weather in Shanghai?", tools=[get_weath
 res = await sdk.LLM.generate("What is in this image?", images=[image("cat.png")])
 ```
 
+### Disabling or Tuning Reasoning / Thinking
+
+Request-level options follow the same precedence as other arguments (per-call
+`**kwargs` > alias presets > `[LLM.default_args]`) and work with every method
+that accepts arguments (`generate`, `stream`, `stream_text`, `json`, `parallel`,
+`inspect`, `model`):
+
+- `reasoning_effort="none"` — forwarded through SlimX `completion_options`
+  (OpenAI / `oai` providers; allowed values are validated by SlimX).
+- `extra_body={...}` — raw fields merged into the outgoing request body, for
+  provider-specific switches such as `{"enable_thinking": False}`.
+- `completion_options={...}` — full SlimX completion-options mapping.
+
+```python
+from ErisPulse import sdk
+
+# Disable thinking on reasoning-capable models / Qwen-compatible endpoints
+res = await sdk.LLM.generate(
+    "Summarize this changelog.",
+    reasoning_effort="none",
+    extra_body={"enable_thinking": False},
+)
+```
+
+They can also be set as defaults or alias presets:
+
+```toml
+[LLM.default_args]
+temperature = 0.7
+max_tokens = 1024
+reasoning_effort = "none"
+extra_body = { enable_thinking = false }
+```
+
 ### Multi-Model Orchestration & Dry-Run Inspection
 
 ```python

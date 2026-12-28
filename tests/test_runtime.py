@@ -793,3 +793,150 @@ async def test_update_config_swaps_resolver_and_clears_caches(monkeypatch):
     assert len(backend.async_instances) == 2
     assert backend.async_instances[1].model == "openai:gpt-new"
     assert backend.async_instances[1].kwargs["hooks"] is not None
+
+
+# ------------------------- 思考 / reasoning 参数透传 -------------------------
+
+
+@pytest.mark.asyncio
+async def test_reasoning_effort_and_extra_body_are_passed_to_model_options(monkeypatch):
+    backend = _FakeBackend()
+    install_fake_slimx(
+        monkeypatch,
+        backend,
+        {"openai": {"async_chat": True, "async_streaming": True}},
+    )
+    runtime = LLMRuntime(config=_config(), logger=_RecordingLogger())
+
+    await runtime.generate(
+        "hi", reasoning_effort="none", extra_body={"enable_thinking": False}
+    )
+
+    instance = backend.async_instances[-1]
+    assert instance.kwargs["completion_options"] == {"reasoning_effort": "none"}
+    assert instance._completion_options == {
+        "reasoning_effort": "none",
+        "enable_thinking": False,
+    }
+    overrides = backend.calls[-1]["overrides"]
+    assert "reasoning_effort" not in overrides
+    assert "extra_body" not in overrides
+    assert "completion_options" not in overrides
+
+    # 相同请求级选项复用缓存的模型实例
+    await runtime.generate(
+        "hi", reasoning_effort="none", extra_body={"enable_thinking": False}
+    )
+    assert len(backend.async_instances) == 1
+
+    # 请求级选项变化时必须重建模型
+    await runtime.generate("hi", reasoning_effort="low")
+    assert len(backend.async_instances) == 2
+    assert backend.async_instances[-1].kwargs["completion_options"] == {
+        "reasoning_effort": "low"
+    }
+
+
+@pytest.mark.asyncio
+async def test_stream_and_json_forward_reasoning_options(monkeypatch):
+    backend = _FakeBackend()
+    install_fake_slimx(
+        monkeypatch,
+        backend,
+        {"openai": {"async_chat": True, "async_streaming": True}},
+    )
+    runtime = LLMRuntime(config=_config(), logger=_RecordingLogger())
+
+    async for _ in runtime.stream(
+        "hi", reasoning_effort="none", extra_body={"enable_thinking": False}
+    ):
+        pass
+    instance = backend.async_instances[-1]
+    assert instance.kwargs["completion_options"] == {"reasoning_effort": "none"}
+    assert instance._completion_options["enable_thinking"] is False
+    overrides = backend.calls[-1]["overrides"]
+    assert "reasoning_effort" not in overrides
+    assert "extra_body" not in overrides
+
+    class _Item:
+        name: str
+
+    await runtime.json(
+        "hi",
+        _Item,
+        reasoning_effort="none",
+        extra_body={"enable_thinking": False},
+    )
+    json_instance = backend.async_instances[-1]
+    assert json_instance.kwargs["completion_options"] == {"reasoning_effort": "none"}
+    assert json_instance._completion_options["enable_thinking"] is False
+    json_call = backend.calls[-1]
+    assert json_call["kind"] == "async_json"
+    assert "reasoning_effort" not in json_call["overrides"]
+    assert "extra_body" not in json_call["overrides"]
+
+
+@pytest.mark.asyncio
+async def test_alias_reasoning_options_are_merged_into_model_options(monkeypatch):
+    backend = _FakeBackend()
+    install_fake_slimx(
+        monkeypatch,
+        backend,
+        {"openai": {"async_chat": True, "async_streaming": True}},
+    )
+    config = _config()
+    config.aliases["no_think"] = {
+        "model": "openai:gpt-fast",
+        "reasoning_effort": "none",
+        "extra_body": {"enable_thinking": False},
+    }
+    runtime = LLMRuntime(config=config, logger=_RecordingLogger())
+
+    await runtime.generate("hi", model="no_think")
+
+    instance = backend.async_instances[-1]
+    assert instance.kwargs["completion_options"] == {"reasoning_effort": "none"}
+    assert instance._completion_options["enable_thinking"] is False
+
+
+@pytest.mark.asyncio
+async def test_invalid_reasoning_options_raise_config_error(monkeypatch):
+    backend = _FakeBackend()
+    install_fake_slimx(
+        monkeypatch,
+        backend,
+        {"openai": {"async_chat": True, "async_streaming": True}},
+    )
+    runtime = LLMRuntime(config=_config(), logger=_RecordingLogger())
+
+    with pytest.raises(LLMConfigError):
+        await runtime.generate("hi", extra_body=["not", "a", "dict"])
+    with pytest.raises(LLMConfigError):
+        runtime.inspect("hi", completion_options="not-a-dict")
+
+
+def test_real_slimx_inspect_forwards_reasoning_effort_and_extra_body():
+    config = LLMConfig(
+        default_model="oai:Qwen/Qwen2.5-7B-Instruct",
+        providers={
+            "oai": {"base_url": "http://localhost:8000/v1", "api_key": "EMPTY"}
+        },
+        default_args={},
+    )
+    runtime = LLMRuntime(config=config, logger=_RecordingLogger())
+
+    inspected = runtime.inspect(
+        "hi", reasoning_effort="none", extra_body={"enable_thinking": False}
+    )
+    assert inspected.payload["reasoning_effort"] == "none"
+    assert inspected.payload["enable_thinking"] is False
+
+    model_instance = runtime.model(
+        "oai:Qwen/Qwen2.5-7B-Instruct",
+        async_mode=False,
+        reasoning_effort="none",
+        extra_body={"enable_thinking": False},
+    )
+    model_request = model_instance.inspect("hi")
+    assert model_request.payload["reasoning_effort"] == "none"
+    assert model_request.payload["enable_thinking"] is False
