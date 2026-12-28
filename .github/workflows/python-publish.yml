@@ -1,0 +1,94 @@
+# Publish ErisPulse-LLM to PyPI.
+#
+# Trigger:
+#   - publishing a GitHub Release for a version tag such as "v0.1.0"
+#   - manually from the Actions tab (workflow_dispatch)
+#
+# The "build" job runs `uv build` to build the sdist and wheel. The
+# "publish-to-pypi" job uploads them to PyPI.
+#
+# Authentication (recommended): PyPI Trusted Publishing (OIDC) — no repository
+# secrets are needed. Set it up once on PyPI:
+#   1. Log in to https://pypi.org and open the project (or "Publishing" →
+#      "Add a new pending publisher" if this is the very first release).
+#   2. Add a GitHub publisher with:
+#        Owner:              adk23333
+#        Repository:         ErisPulse-LLM
+#        Workflow name:      python-publish.yml
+#        Environment name:   (leave empty — this workflow uses no GitHub environment)
+#   3. Publish a GitHub Release for a tag "v<version>" (or run this workflow
+#      manually from the Actions tab); the publish job gets a short-lived OIDC
+#      token via `id-token: write` and uploads without a password.
+#
+# Alternative: PyPI API token (use this if Trusted Publishing is not available)
+#   1. Create a PyPI API token scoped to the ErisPulse-LLM project.
+#   2. Add it as the repository secret PYPI_API_TOKEN
+#      (Settings → Secrets and variables → Actions → New repository secret).
+#   3. In the "Publish distributions to PyPI" step add:
+#          with:
+#            password: ${{ secrets.PYPI_API_TOKEN }}
+#      and remove `id-token: write` from the publish job permissions.
+
+name: Publish to PyPI
+
+"on":
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Serialize runs for the same tag: runs for the same tag never overlap.
+concurrency:
+  group: pypi-publish-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build sdist and wheel
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Build sdist and wheel
+        run: uv build
+
+      - name: Upload distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+          if-no-files-found: error
+
+  publish-to-pypi:
+    name: Publish to PyPI
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write   # OIDC token for PyPI Trusted Publishing
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Publish distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        # Trusted Publishing needs no `with:` block: the action exchanges the OIDC
+        # token from `id-token: write` for a short-lived PyPI token.
+        #
+        # API token fallback: add the lines below and remove `id-token: write`
+        # from this job's permissions.
+        # with:
+        #   password: ${{ secrets.PYPI_API_TOKEN }}
